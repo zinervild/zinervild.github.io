@@ -543,6 +543,7 @@
           var res = fmtRes(entry);
           if (res) parts.push(res);
           if (entry.noWatermark) parts.push("sem logotipo da Shopee");
+          if (entry.silent) parts.push("sem som");
           return parts.join(" · ");
         }
 
@@ -812,32 +813,142 @@
           });
         }
 
+        // Confere se o arquivo baixado é vídeo de verdade antes de dizer
+        // "Pronto!". Diagnóstico de 24/12/2026 (reel DhWQScfvz0P, do
+        // @maceioalagoas, liberado para baixar dentro do Instagram): a
+        // rota principal resolveu o reel como IMAGEM — devolveu a capa
+        // em JPEG de 47 KB com nome .jpg — e o app aceitou, porque só
+        // conferia o tamanho. Resultado na captura do usuário: prévia
+        // preta com play cortado e "Salvar MP4" salvando uma foto
+        // renomeada. O botão "Baixar" do Instagram é só do próprio
+        // app; para fora, reel com música licenciada pode não expor o
+        // arquivo com som, e o serviço de busca entrega só a capa.
+        // Agora: imagem/HTML/JSON/áudio puro é recusado e a próxima
+        // rota é tentada; MP4 em VP9/AV1 (que o iPhone não toca nem na
+        // prévia nem na galeria — é o que as rotas reserva entregam
+        // para esse reel, ainda por cima sem a faixa de áudio) também
+        // é recusado em favor da próxima rota, e só é entregue se
+        // nenhuma outra funcionar, com aviso. Vídeo sem faixa de
+        // áudio é aceito, mas marcado para o aviso na tela e para o
+        // MP3 ficar indisponível.
+        function inspectVideoBlob(blob) {
+          var unknown = { kind: "video", codec: null, silent: false };
+          if (!blob || !blob.slice || !blob.arrayBuffer) return Promise.resolve(unknown);
+          function bytesOf(part) {
+            return part.arrayBuffer().then(function (buf) { return new Uint8Array(buf); });
+          }
+          function hasTag(bytes, tag) {
+            var t = [tag.charCodeAt(0), tag.charCodeAt(1), tag.charCodeAt(2), tag.charCodeAt(3)];
+            for (var i = 0; i + 4 <= bytes.length; i++) {
+              if (bytes[i] === t[0] && bytes[i + 1] === t[1] &&
+                  bytes[i + 2] === t[2] && bytes[i + 3] === t[3]) return true;
+            }
+            return false;
+          }
+          return bytesOf(blob.slice(0, 16)).then(function (head) {
+            var type = String(blob.type || "").toLowerCase();
+            var notVideo = { kind: "not-video", codec: null, silent: false };
+            // Assinaturas de imagem/página: nunca é o vídeo.
+            if (head.length >= 3 && head[0] === 0xFF && head[1] === 0xD8 && head[2] === 0xFF) return notVideo; // JPEG
+            if (head.length >= 4 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4E && head[3] === 0x47) return notVideo; // PNG
+            if (head.length >= 4 && head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x38) return notVideo; // GIF
+            if (head.length >= 12 && hasTag(head.subarray(0, 4), "RIFF") && hasTag(head.subarray(8, 12), "WEBP")) return notVideo;
+            if (head.length >= 1 && (head[0] === 0x3C || head[0] === 0x7B)) return notVideo; // HTML ou JSON
+            // WebM/Matroska: aceita como veio (link direto do usuário).
+            if (head.length >= 4 && head[0] === 0x1A && head[1] === 0x45 && head[2] === 0xDF && head[3] === 0xA3) return unknown;
+            var box = head.length >= 8
+              ? String.fromCharCode(head[4], head[5], head[6], head[7]) : "";
+            var mp4Boxes = ["ftyp", "styp", "moov", "mdat", "free", "skip", "wide", "pnot", "sidx", "moof"];
+            if (mp4Boxes.indexOf(box) === -1) {
+              // Assinatura desconhecida: só recusa se o tipo declarado
+              // também não for de vídeo.
+              if (/^(image\/|text\/html|application\/json)/.test(type)) return notVideo;
+              return unknown;
+            }
+            // MP4/MOV: procura a caixa "moov" (metadados) andando pelas
+            // caixas de primeiro nível, sem ler o arquivo inteiro.
+            function readBoxHeader(offset) {
+              return bytesOf(blob.slice(offset, offset + 16)).then(function (h) {
+                if (h.length < 8) return null;
+                var size = (h[0] * 16777216) + (h[1] << 16) + (h[2] << 8) + h[3];
+                var name = String.fromCharCode(h[4], h[5], h[6], h[7]);
+                var headerLen = 8;
+                if (size === 1 && h.length >= 16) {
+                  // Tamanho de 64 bits (arquivo grande).
+                  size = 0;
+                  for (var i = 8; i < 16; i++) size = size * 256 + h[i];
+                  headerLen = 16;
+                } else if (size === 0) {
+                  size = blob.size - offset;
+                }
+                if (size < headerLen) return null;
+                return { name: name, size: size, offset: offset };
+              });
+            }
+            function findMoov(offset, guard) {
+              if (offset + 8 > blob.size || guard <= 0) return Promise.resolve(null);
+              return readBoxHeader(offset).then(function (b) {
+                if (!b) return null;
+                if (b.name === "moov") return b;
+                return findMoov(offset + b.size, guard - 1);
+              });
+            }
+            return findMoov(0, 64).then(function (moov) {
+              if (!moov) return unknown;
+              var readLen = Math.min(moov.size, 16 * 1048576);
+              return bytesOf(blob.slice(moov.offset, moov.offset + readLen)).then(function (meta) {
+                var hasVideo = hasTag(meta, "vide");
+                var hasAudio = hasTag(meta, "soun");
+                if (!hasVideo && hasAudio) return notVideo; // só áudio
+                var codec = null;
+                if (!hasTag(meta, "avc1") && !hasTag(meta, "hvc1") && !hasTag(meta, "hev1")) {
+                  if (hasTag(meta, "vp09")) codec = "vp9";
+                  else if (hasTag(meta, "av01")) codec = "av1";
+                }
+                return { kind: "video", codec: codec, silent: hasVideo && !hasAudio };
+              });
+            });
+          }).catch(function () { return unknown; });
+        }
+        function validateVideoBlob(blob, info) {
+          return inspectVideoBlob(blob).then(function (r) {
+            if (r.kind === "not-video") throw new Error("not-video");
+            if (info) info.silent = !!r.silent;
+            if (r.codec === "vp9" || r.codec === "av1") {
+              var e = new Error("unplayable-codec");
+              e.blob = blob;
+              e.silent = !!r.silent;
+              throw e;
+            }
+            return blob;
+          });
+        }
+
         // Baixa o arquivo; se o CDN não liberar leitura direta no navegador
         // (CORS), tenta de novo por um proxy público de leitura.
-        function fetchBlobSmart(url, signal) {
-          return fetchWithProgress(url, signal).then(function (r) {
-            if (r.blob.size < 20000) throw new Error("too-small");
-            return r.blob;
-          }).catch(function (e) {
-            if (e && (e.name === "AbortError" || e.message === "too-small")) throw e;
-            setStatus("Buscando o arquivo por outra rota…");
-            return fetchWithProgress("https://corsproxy.link/?" + encodeURIComponent(url), signal)
-              .then(function (r) {
-                if (r.blob.size < 20000) throw new Error("too-small");
-                // Esse proxy corta a resposta em 5 MiB exatos (testado em
-                // 24/12/2026 com um MP4 de 26,9 MB): aceitar esse tamanho
-                // seria salvar um vídeo truncado e corrompido.
-                if (r.blob.size === 5242880) throw new Error("truncated");
-                return r.blob;
-              }).catch(function (e2) {
-                if (e2 && (e2.name === "AbortError" || e2.message === "too-small")) throw e2;
-                return fetchWithProgress("https://api.allorigins.win/raw?url=" + encodeURIComponent(url), signal)
-                  .then(function (r) {
-                    if (r.blob.size < 20000) throw new Error("too-small");
-                    return r.blob;
-                  });
-              });
-          });
+        function fetchBlobSmart(url, signal, info) {
+          var attempts = [
+            url,
+            "https://corsproxy.link/?" + encodeURIComponent(url),
+            "https://api.allorigins.win/raw?url=" + encodeURIComponent(url)
+          ];
+          function step(idx) {
+            if (idx > 0) setStatus("Buscando o arquivo por outra rota…");
+            return fetchWithProgress(attempts[idx], signal).then(function (r) {
+              if (r.blob.size < 20000) throw new Error("too-small");
+              // Esse proxy corta a resposta em 5 MiB exatos (testado em
+              // 24/12/2026 com um MP4 de 26,9 MB): aceitar esse tamanho
+              // seria salvar um vídeo truncado e corrompido.
+              if (idx === 1 && r.blob.size === 5242880) throw new Error("truncated");
+              return validateVideoBlob(r.blob, info);
+            }).catch(function (e) {
+              if (e && (e.name === "AbortError" || e.message === "too-small" ||
+                        e.message === "unplayable-codec")) throw e;
+              if (idx + 1 >= attempts.length) throw e;
+              return step(idx + 1);
+            });
+          }
+          return step(0);
         }
 
         // Rota principal: instâncias públicas do Cobalt (serviço aberto de
@@ -883,7 +994,9 @@
               for (var i = 0; i < data.picker.length; i++) {
                 if (data.picker[i].type === "video" && data.picker[i].url) { url = data.picker[i].url; break; }
               }
-              if (!url && data.picker[0]) url = data.picker[0].url;
+              // Sem item de vídeo no picker (foto/carrossel), não pega
+              // a foto: ela viraria um "MP4" que não toca.
+              if (!url) throw new Error("not-video");
             }
             if (!url) {
               var code = data && data.error && data.error.code;
@@ -891,8 +1004,15 @@
               err.cobaltResolve = true;
               throw err;
             }
-            if (data.filename) info.filename = data.filename;
-            return fetchBlobSmart(url, signal);
+            // O serviço às vezes resolve um Reel como imagem (capa em
+            // JPEG, nome .jpg — reel DhWQScfvz0P em 24/12/2026, em
+            // todas as qualidades). Recusa antes de baixar, para a
+            // próxima rota tentar o vídeo de verdade.
+            if (data.filename && /\.(jpe?g|png|webp|gif)$/i.test(data.filename)) {
+              throw new Error("not-video");
+            }
+            if (data.filename && /\.(mp4|mov|webm)$/i.test(data.filename)) info.filename = data.filename;
+            return fetchBlobSmart(url, signal, info);
           });
         }
         function cobaltRequestBest(instance, info, signal, authToken) {
@@ -901,6 +1021,9 @@
             return cobaltRequest(instance, info, signal, authToken, qualities[qi])
               .catch(function (e) {
                 if (e && e.name === "AbortError") throw e;
+                // Veio imagem ou formato que o celular não toca:
+                // descer a qualidade na mesma instância não muda isso.
+                if (e && (e.message === "not-video" || e.message === "unplayable-codec")) throw e;
                 if (e && e.cobaltResolve && qi + 1 < qualities.length) {
                   return attempt(qi + 1);
                 }
@@ -1142,7 +1265,7 @@
               });
               var pick = streams[0];
               if (data.title && !info.filename) info.filename = data.title + ".mp4";
-              return fetchBlobSmart(pick.url, signal);
+              return fetchBlobSmart(pick.url, signal, info);
             }).catch(function (e) {
               if (e && e.name === "AbortError") throw e;
               return attempt(idx + 1);
@@ -1253,7 +1376,7 @@
             var url = pick && pick.url;
             if (!data || !data.ok || !url) throw new Error("clipdrop-no-url");
             if (data.thumbnail && !info.cover) info.cover = data.thumbnail;
-            return fetchBlobSmart(url, signal);
+            return fetchBlobSmart(url, signal, info);
           });
         }
 
@@ -1333,7 +1456,7 @@
         // corta em 5 MiB é detectado e descartado). Se não der, o
         // "Salvar MP4" aponta direto para esse endereço — o navegador
         // baixa nativamente, só a prévia/MP3 ficam de fora.
-        function fetchVerifiedBlob(url, expected, signal) {
+        function fetchVerifiedBlob(url, expected, signal, info) {
           var routes = [url,
             "https://corsproxy.link/?" + encodeURIComponent(url),
             "https://api.allorigins.win/raw?url=" + encodeURIComponent(url)];
@@ -1343,9 +1466,10 @@
               if (r.blob.size < 20000) throw new Error("too-small");
               if (expected && r.blob.size !== expected) throw new Error("truncated");
               if (!expected && r.blob.size === 5242880) throw new Error("truncated");
-              return r.blob;
+              return validateVideoBlob(r.blob, info);
             }).catch(function (e) {
-              if (e && e.name === "AbortError") throw e;
+              if (e && (e.name === "AbortError" || e.message === "not-video" ||
+                        e.message === "unplayable-codec")) throw e;
               return step(idx + 1);
             });
           }
@@ -1363,9 +1487,12 @@
             if (d.status === "completed" && d.downloadUrl) {
               setBar(-1);
               setStatus("Vídeo pronto no servidor, trazendo o arquivo…");
-              return fetchVerifiedBlob(d.downloadUrl, d.sizeBytes || 0, signal)
+              return fetchVerifiedBlob(d.downloadUrl, d.sizeBytes || 0, signal, info)
                 .catch(function (e) {
                   if (e && e.name === "AbortError") throw e;
+                  // Arquivo que não é vídeo ou não toca no celular não
+                  // vira "salvar direto": a próxima rota tenta.
+                  if (e && (e.message === "not-video" || e.message === "unplayable-codec")) throw e;
                   info.directSaveUrl = d.downloadUrl;
                   info.directSaveSize = d.sizeBytes || 0;
                   throw new Error("direct-save-only");
@@ -1427,7 +1554,7 @@
               saveFilename(res, info);
               return streamResponseBlob(res).then(function (blob) {
                 if (blob.size < 20000) throw new Error("too-small");
-                return blob;
+                return validateVideoBlob(blob, info);
               });
             }
             return res.json().catch(function () { return null; }).then(function (data) {
@@ -1533,6 +1660,28 @@
           return attempt(0);
         }
 
+        // Reserva do Instagram: o mesmo serviço que prepara o YouTube
+        // também resolve Reel. Testado em 24/12/2026 com o reel
+        // DhWQScfvz0P (o que a rota principal entregava como foto):
+        // em 1080p/720p ele entrega o arquivo em VP9 e sem áudio —
+        // o iPhone não toca —, mas em 480p entrega o MP4 comum
+        // (H.264, 720×1280), ainda sem a faixa de áudio, porque o
+        // Instagram separa o som desse reel. Por isso: pede 1080p e,
+        // se vier em formato que o celular não toca, desce para a
+        // versão comum antes de desistir da rota.
+        function viaSaveApiInstagram(info, signal) {
+          return saveAttempt(info, signal, "1080p").catch(function (e) {
+            if (!e || e.message !== "unplayable-codec") throw e;
+            var codecErr = e;
+            setStatus("Essa versão veio num formato que o celular não toca; buscando a versão comum do vídeo…");
+            return saveAttempt(info, signal, "480p").catch(function (e2) {
+              if (e2 && (e2.name === "AbortError" || e2.message === "direct-save-only" ||
+                         e2.message === "unplayable-codec")) throw e2;
+              throw codecErr;
+            });
+          });
+        }
+
         // Reserva do TikTok: API pública do tikwm. O "&hd=1" é o que faz
         // a resposta trazer o hdplay (a maior versão, 1080×1920 quando o
         // original tem); sem ele só vem o play comum — testado em
@@ -1547,7 +1696,7 @@
               if (!url) throw new Error("tikwm-no-url");
               if (url.charAt(0) === "/") url = "https://www.tikwm.com" + url;
               if (d.cover && !info.cover) info.cover = d.cover;
-              return fetchBlobSmart(url, signal);
+              return fetchBlobSmart(url, signal, info);
             });
         }
 
@@ -1588,7 +1737,7 @@
                 if (!pick || c.score > pick.score) pick = c;
               });
               if (!pick) throw new Error("vx-no-url");
-              return fetchBlobSmart(pick.url, signal);
+              return fetchBlobSmart(pick.url, signal, info);
             });
         }
 
@@ -1712,7 +1861,7 @@
               var originalUrl = shopeeOriginalUrl(videoUrl);
               if (originalUrl && originalUrl !== videoUrl) {
                 setStatus("Achei a versão sem o logotipo da Shopee — é o arquivo original, em qualidade maior, então pode demorar um pouco. Baixando…");
-                return fetchBlobSmart(originalUrl, signal).then(function (blob) {
+                return fetchBlobSmart(originalUrl, signal, info).then(function (blob) {
                   info.noWatermark = true;
                   info.watermarkFallback = false;
                   return blob;
@@ -1721,12 +1870,12 @@
                   info.noWatermark = false;
                   info.watermarkFallback = true;
                   setStatus("A versão sem logotipo não veio para esse vídeo; baixando a versão com a marca da Shopee…");
-                  return fetchBlobSmart(videoUrl, signal);
+                  return fetchBlobSmart(videoUrl, signal, info);
                 });
               }
-              return fetchBlobSmart(videoUrl, signal);
+              return fetchBlobSmart(videoUrl, signal, info);
             }
-            if (videoUrl) return fetchBlobSmart(videoUrl, signal);
+            if (videoUrl) return fetchBlobSmart(videoUrl, signal, info);
             // Sem MP4 no HTML, mas com o endereço completo do vídeo
             // (og:url): tenta o serviço de download com ele limpo. É o
             // caso do link curto do Kwai quando a expansão falha.
@@ -1747,7 +1896,7 @@
         // tenta a próxima antes de mostrar erro.
         function attemptFor(info, signal) {
           var chains = {
-            instagram: [viaCobalt, viaEmbed, viaCobaltTurnstile],
+            instagram: [viaCobalt, viaEmbed, viaSaveApiInstagram, viaClipDrop, viaCobaltTurnstile],
             tiktok: [viaCobalt, viaTikwm, viaClipDrop, viaCobaltTurnstile],
             // YouTube sem a rota de verificação: ela não libera neste
             // endereço (caixa vazia, sem caixinha para tocar — captura
@@ -1761,7 +1910,7 @@
             x: [viaCobalt, viaVxTwitter, viaCobaltTurnstile],
             pinterest: [viaCobalt, viaClipDrop, viaCobaltTurnstile],
             facebook: [viaCobalt, viaClipDrop, viaCobaltTurnstile],
-            direct: [function (i, s) { return fetchBlobSmart(i.page, s); }]
+            direct: [function (i, s) { return fetchBlobSmart(i.page, s, i); }]
           };
           // Link curto vira link completo primeiro; o info resolvido é
           // copiado de volta para o original, para prévia, histórico e
@@ -1779,13 +1928,28 @@
             }
             if (info.kind === "share") throw new Error("share-unresolved");
             var chain = chains[info.platform] || [viaCobalt];
+            // Arquivo em formato que o celular pode não tocar (VP9/AV1
+            // em MP4): fica guardado como último recurso enquanto as
+            // outras rotas tentam uma versão comum. Se nenhuma der,
+            // ele é entregue com aviso, em vez de erro seco.
+            var softFallback = null;
             function step(idx) {
               return chain[idx](info, signal).catch(function (e) {
                 if (e && e.name === "AbortError") throw e;
                 // Arquivo pronto, só falta salvar pelo endereço direto:
                 // não faz sentido tentar as outras rotas.
                 if (e && e.message === "direct-save-only") throw e;
-                if (idx + 1 >= chain.length) throw e;
+                if (e && e.message === "unplayable-codec" && e.blob && !softFallback) {
+                  softFallback = { blob: e.blob, silent: !!e.silent };
+                }
+                if (idx + 1 >= chain.length) {
+                  if (softFallback) {
+                    info.codecWarning = true;
+                    info.silent = softFallback.silent;
+                    return softFallback.blob;
+                  }
+                  throw e;
+                }
                 setStatus("Primeira rota falhou, tentando outra…");
                 setBar(-1);
                 return step(idx + 1);
@@ -2368,7 +2532,10 @@
           actions.className = "actions show";
           meta.textContent = entryMetaText(entry);
           resetMp3Ui(entry);
-          if (!entry.blob) {
+          if (entry.silent) {
+            saveMp3Btn.disabled = true;
+            setMp3Status("Esse vídeo veio sem faixa de áudio, então não há MP3 para extrair dele.", "");
+          } else if (!entry.blob) {
             saveMp3Btn.disabled = true;
             setMp3Status("Para esse vídeo, o MP3 não está disponível aqui — salve o MP4.", "");
           }
@@ -2403,10 +2570,19 @@
             : "Abrir no " + ((PLATFORMS[info.platform] || {}).label || "original");
           shareBtn.hidden = !(navigator.canShare && currentFile && navigator.canShare({ files: [currentFile] }));
           actions.className = "actions show";
-          meta.textContent = filename + " · " + fmtMB(blob.size) + (info.noWatermark ? " · sem logotipo da Shopee" : "");
+          meta.textContent = filename + " · " + fmtMB(blob.size) + (info.noWatermark ? " · sem logotipo da Shopee" : "") + (info.silent ? " · sem som" : "");
           setBar(100);
           fallbackEl.hidden = true;
           var readyMsg = "Pronto! Confira a prévia e toque em “Salvar MP4” — ou em “Salvar MP3” para guardar só o áudio. Ele também ficou no histórico, nos três pontinhos no canto superior direito.";
+          if (info.silent || info.codecWarning) {
+            readyMsg = "Pronto! Confira a prévia e toque em “Salvar MP4”. Ele também ficou no histórico, nos três pontinhos no canto superior direito.";
+            if (info.silent) {
+              readyMsg += " Um aviso: esse vídeo veio sem som. O Instagram separa o áudio de alguns reels — geralmente os com música licenciada — e as rotas de busca só entregam a imagem, mesmo quando o botão “Baixar” aparece dentro do próprio Instagram; por isso também não há MP3 para extrair dele.";
+            }
+            if (info.codecWarning) {
+              readyMsg += " Outro aviso: o arquivo veio num formato que alguns celulares não tocam na prévia nem na galeria. Se não abrir no aparelho, tente assistir num reprodutor como o VLC.";
+            }
+          }
           if (info.linkCount > 1) {
             readyMsg += " Achei " + info.linkCount + " links no texto colado e baixei o primeiro — cole o próximo para baixar outro.";
           }
@@ -2419,7 +2595,8 @@
           var entry = addHistory({
             ok: true, platform: info.platform, code: info.code, page: info.page,
             size: blob.size, blob: blob, blobUrl: currentBlobUrl,
-            filename: filename, cover: poster, noWatermark: !!info.noWatermark
+            filename: filename, cover: poster, noWatermark: !!info.noWatermark,
+            silent: !!info.silent
           });
           currentEntryId = entry.id;
           currentEntry = entry;
@@ -2433,6 +2610,10 @@
             }
           });
           resetMp3Ui(entry);
+          if (entry.silent) {
+            saveMp3Btn.disabled = true;
+            setMp3Status("Esse vídeo veio sem faixa de áudio, então não há MP3 para extrair dele.", "");
+          }
           renderHistory();
           if (window.innerWidth <= 860) phone.scrollIntoView({ behavior: "smooth", block: "center" });
         }
@@ -2485,6 +2666,7 @@
             return;
           }
           var extra = {
+            instagram: " No Instagram, o botão “Baixar” dentro do app é só do próprio Instagram e não libera o arquivo para fora: reel com música licenciada, restrição de idade ou região, ou conta privada, pode não ter arquivo público para buscar — e foto ou carrossel sem vídeo não tem MP4 para baixar.",
             shopee: " Na Shopee, o link que funciona é o do Shopee Video (compartilhar → copiar link, formato br.shp.ee ou sv.shopee.com.br/share-video/…); link de produto nem sempre expõe o arquivo.",
             threads: " O Threads depende de verificação rápida e é o mais instável agora; tente de novo em alguns minutos.",
             youtube: " No YouTube, vídeo muito longo baixa um arquivo bem grande e o preparo pode demorar; vídeo com restrição de idade, privado ou só para membros não tem arquivo público.",
@@ -2824,9 +3006,9 @@
           });
           window.addEventListener("load", function () {
             try {
-              navigator.serviceWorker.register("data:application/javascript;base64,LyogWmluZXJ2aWxkIOKAlCBzZXJ2aWNlIHdvcmtlci4KICAgRmljYSBlbSBhc3NldHMvICjDum5pY2EgcGFzdGEgc2VydmlkYSBhbMOpbSBkbyBpbmRleC5odG1sKSwgZW50w6NvIG8gZXNjb3BvCiAgIHBhZHLDo28gZGVsZSBjb2JyZSBhc3NldHMvLiBBIHDDoWdpbmEgdGVudGEgcmVnaXN0cmFyIGNvbSBlc2NvcG8gZGEgcmFpejoKICAgc2UgbyBzZXJ2aWRvciB1bSBkaWEgbWFuZGFyIG8gY2FiZcOnYWxobyBTZXJ2aWNlLVdvcmtlci1BbGxvd2VkLCBlbGUgcGFzc2EKICAgYSBjb250cm9sYXIgYSBww6FnaW5hIGludGVpcmEgZSBvIENocm9tZSBvZmVyZWNlIGEgaW5zdGFsYcOnw6NvIGNvbXBsZXRhLgogICBTZW0gaXNzbywgZWxlIGFpbmRhIGd1YXJkYSBhIGNhc2NhIGRvIGFwcCBlbSBjYWNoZS4KICAgRXN0cmF0w6lnaWE6IG5hdmVnYcOnw6NvIHNlbXByZSBwZWxhIHJlZGUgcHJpbWVpcm8gKG51bmNhIHNlcnZlIHZlcnPDo28KICAgdmVsaGEgZGEgcMOhZ2luYSksIGNvbSBvIGNhY2hlIHPDsyBjb21vIHJlc2VydmEgb2ZmbGluZTsgYXJxdWl2b3MgZG8KICAgcHLDs3ByaW8gYXBwIGVtIHN0YWxlLXdoaWxlLXJldmFsaWRhdGUuIENoYW1hZGFzIHBhcmEgZm9yYSAoQVBJcyBkZQogICBkb3dubG9hZCwgZm9udGVzLCBDRE5zIGRlIHbDrWRlbykgcGFzc2FtIGRpcmV0bywgc2VtIGludGVyY2VwdGHDp8Ojby4KICAgQXR1YWxpemHDp8Ojbzogc3ViaXIgbyBDQUNIRSBhIGNhZGEgbXVkYW7Dp2Egdmlzw612ZWwgKG5vbWUsIGxheW91dCkg4oCUIMOpIG8KICAgcXVlIGZheiBvIG5hdmVnYWRvciBpbnN0YWxhciBlc3RhIHZlcnPDo28sIGFwYWdhciBvcyBjYWNoZXMgYW50aWdvcwogICAoaW5jbHVzaXZlIG9zIGRlIHZlcnPDtWVzIGNvbSBvIG5vbWUgYW50aWdvIGRvIGFwcCkgZSwgbmEgaW5zdGFsYcOnw6NvLAogICBidXNjYXIgYSBjYXNjYSBjb20gY2FjaGU6InJlbG9hZCIsIHF1ZSBpZ25vcmEgZSByZW5vdmEgbyBjYWNoZSBIVFRQIGRvCiAgIGFwYXJlbGhvLiBTZW0gaXNzbywgdW0gY2VsdWxhciBjb20gYSBww6FnaW5hIGFudGlnYSBlbSBjYWNoZSBjb250aW51YXZhCiAgIG1vc3RyYW5kbyBhIHZlcnPDo28gdmVsaGEgbWVzbW8gZGVwb2lzIGRhIGNvcnJlw6fDo28gcHVibGljYWRhLiAqLwp2YXIgQ0FDSEUgPSAiemluZXJ2aWxkLXY1IjsKdmFyIFNIRUxMID0gWwogICIuLi9pbmRleC5odG1sIiwKICAibWFuaWZlc3QuanNvbiIsCiAgImxhbWUubWluLmpzIiwKICAiaWNvbi0xOTIucG5nIiwKICAiaWNvbi01MTIucG5nIiwKICAiaWNvbi1tYXNrYWJsZS01MTIucG5nIiwKICAiYXBwbGUtdG91Y2gtaWNvbi5wbmciCl07CgpzZWxmLmFkZEV2ZW50TGlzdGVuZXIoImluc3RhbGwiLCBmdW5jdGlvbiAoZXZlbnQpIHsKICBldmVudC53YWl0VW50aWwoCiAgICBjYWNoZXMub3BlbihDQUNIRSkudGhlbihmdW5jdGlvbiAoY2FjaGUpIHsKICAgICAgLy8gY2FjaGU6InJlbG9hZCIgZW0gY2FkYSBhcnF1aXZvOiBudW5jYSBtb250YSBhIGNhc2NhIG5vdmEgYSBwYXJ0aXIKICAgICAgLy8gZGUgY8OzcGlhIHZlbGhhIGRvIGNhY2hlIEhUVFAsIGUgYWluZGEgcmVub3ZhIGVzc2UgY2FjaGUg4oCUIGEKICAgICAgLy8gcHLDs3hpbWEgYWJlcnR1cmEgZGEgcMOhZ2luYSBqw6EgcGVnYSBhIHZlcnPDo28gbm92YS4KICAgICAgcmV0dXJuIFByb21pc2UuYWxsKFNIRUxMLm1hcChmdW5jdGlvbiAodXJsKSB7CiAgICAgICAgcmV0dXJuIGZldGNoKHVybCwgeyBjYWNoZTogInJlbG9hZCIsIGNyZWRlbnRpYWxzOiAic2FtZS1vcmlnaW4iIH0pCiAgICAgICAgICAudGhlbihmdW5jdGlvbiAocmVzcG9uc2UpIHsKICAgICAgICAgICAgaWYgKHJlc3BvbnNlICYmIHJlc3BvbnNlLm9rKSByZXR1cm4gY2FjaGUucHV0KHVybCwgcmVzcG9uc2UpOwogICAgICAgICAgfSkKICAgICAgICAgIC5jYXRjaChmdW5jdGlvbiAoKSB7IC8qIGFycXVpdm8gb3BjaW9uYWwgZm9yYSBkbyBhcjogc2VndWUgKi8gfSk7CiAgICAgIH0pKTsKICAgIH0pLnRoZW4oZnVuY3Rpb24gKCkgewogICAgICByZXR1cm4gc2VsZi5za2lwV2FpdGluZygpOwogICAgfSkKICApOwp9KTsKCnNlbGYuYWRkRXZlbnRMaXN0ZW5lcigiYWN0aXZhdGUiLCBmdW5jdGlvbiAoZXZlbnQpIHsKICBldmVudC53YWl0VW50aWwoCiAgICBjYWNoZXMua2V5cygpLnRoZW4oZnVuY3Rpb24gKGtleXMpIHsKICAgICAgcmV0dXJuIFByb21pc2UuYWxsKGtleXMubWFwKGZ1bmN0aW9uIChrZXkpIHsKICAgICAgICByZXR1cm4ga2V5ID09PSBDQUNIRSA/IG51bGwgOiBjYWNoZXMuZGVsZXRlKGtleSk7CiAgICAgIH0pKTsKICAgIH0pLnRoZW4oZnVuY3Rpb24gKCkgewogICAgICByZXR1cm4gc2VsZi5jbGllbnRzLmNsYWltKCk7CiAgICB9KQogICk7Cn0pOwoKc2VsZi5hZGRFdmVudExpc3RlbmVyKCJmZXRjaCIsIGZ1bmN0aW9uIChldmVudCkgewogIHZhciByZXF1ZXN0ID0gZXZlbnQucmVxdWVzdDsKICBpZiAocmVxdWVzdC5tZXRob2QgIT09ICJHRVQiKSByZXR1cm47CgogIHZhciB1cmwgPSBuZXcgVVJMKHJlcXVlc3QudXJsKTsKICBpZiAodXJsLm9yaWdpbiAhPT0gc2VsZi5sb2NhdGlvbi5vcmlnaW4pIHJldHVybjsKCiAgaWYgKHJlcXVlc3QubW9kZSA9PT0gIm5hdmlnYXRlIikgewogICAgZXZlbnQucmVzcG9uZFdpdGgoCiAgICAgIC8vIGNhY2hlOiJuby1jYWNoZSIgZm9yw6dhIHJldmFsaWRhciBjb20gbyBzZXJ2aWRvcjogc2VtIGlzc28gbwogICAgICAvLyBuYXZlZ2Fkb3IgcG9kZSByZXVzYXIgYSBww6FnaW5hIGFudGlnYSBkbyBjYWNoZSBIVFRQIHBvciBoZXVyw61zdGljYQogICAgICAvLyBlIG8gdXN1w6FyaW8gZmljYSBwcmVzbyBudW1hIHZlcnPDo28gdmVsaGEuCiAgICAgIGZldGNoKHJlcXVlc3QsIHsgY2FjaGU6ICJuby1jYWNoZSIgfSkudGhlbihmdW5jdGlvbiAocmVzcG9uc2UpIHsKICAgICAgICB2YXIgY29weSA9IHJlc3BvbnNlLmNsb25lKCk7CiAgICAgICAgY2FjaGVzLm9wZW4oQ0FDSEUpLnRoZW4oZnVuY3Rpb24gKGNhY2hlKSB7CiAgICAgICAgICBjYWNoZS5wdXQoIi4uL2luZGV4Lmh0bWwiLCBjb3B5KTsKICAgICAgICB9KTsKICAgICAgICByZXR1cm4gcmVzcG9uc2U7CiAgICAgIH0pLmNhdGNoKGZ1bmN0aW9uICgpIHsKICAgICAgICByZXR1cm4gY2FjaGVzLm1hdGNoKCIuLi9pbmRleC5odG1sIik7CiAgICAgIH0pCiAgICApOwogICAgcmV0dXJuOwogIH0KCiAgZXZlbnQucmVzcG9uZFdpdGgoCiAgICBjYWNoZXMubWF0Y2gocmVxdWVzdCkudGhlbihmdW5jdGlvbiAoY2FjaGVkKSB7CiAgICAgIHZhciBuZXR3b3JrID0gZmV0Y2gocmVxdWVzdCwgeyBjYWNoZTogIm5vLWNhY2hlIiB9KS50aGVuKGZ1bmN0aW9uIChyZXNwb25zZSkgewogICAgICAgIGlmIChyZXNwb25zZSAmJiByZXNwb25zZS5vaykgewogICAgICAgICAgdmFyIGNvcHkgPSByZXNwb25zZS5jbG9uZSgpOwogICAgICAgICAgY2FjaGVzLm9wZW4oQ0FDSEUpLnRoZW4oZnVuY3Rpb24gKGNhY2hlKSB7CiAgICAgICAgICAgIGNhY2hlLnB1dChyZXF1ZXN0LCBjb3B5KTsKICAgICAgICAgIH0pOwogICAgICAgIH0KICAgICAgICByZXR1cm4gcmVzcG9uc2U7CiAgICAgIH0pLmNhdGNoKGZ1bmN0aW9uICgpIHsKICAgICAgICByZXR1cm4gY2FjaGVkOwogICAgICB9KTsKICAgICAgcmV0dXJuIGNhY2hlZCB8fCBuZXR3b3JrOwogICAgfSkKICApOwp9KTsK", { scope: "./", updateViaCache: "none" })
+              navigator.serviceWorker.register("data:application/javascript;base64,LyogWmluZXJ2aWxkIOKAlCBzZXJ2aWNlIHdvcmtlci4KICAgRmljYSBlbSBhc3NldHMvICjDum5pY2EgcGFzdGEgc2VydmlkYSBhbMOpbSBkbyBpbmRleC5odG1sKSwgZW50w6NvIG8gZXNjb3BvCiAgIHBhZHLDo28gZGVsZSBjb2JyZSBhc3NldHMvLiBBIHDDoWdpbmEgdGVudGEgcmVnaXN0cmFyIGNvbSBlc2NvcG8gZGEgcmFpejoKICAgc2UgbyBzZXJ2aWRvciB1bSBkaWEgbWFuZGFyIG8gY2FiZcOnYWxobyBTZXJ2aWNlLVdvcmtlci1BbGxvd2VkLCBlbGUgcGFzc2EKICAgYSBjb250cm9sYXIgYSBww6FnaW5hIGludGVpcmEgZSBvIENocm9tZSBvZmVyZWNlIGEgaW5zdGFsYcOnw6NvIGNvbXBsZXRhLgogICBTZW0gaXNzbywgZWxlIGFpbmRhIGd1YXJkYSBhIGNhc2NhIGRvIGFwcCBlbSBjYWNoZS4KICAgRXN0cmF0w6lnaWE6IG5hdmVnYcOnw6NvIHNlbXByZSBwZWxhIHJlZGUgcHJpbWVpcm8gKG51bmNhIHNlcnZlIHZlcnPDo28KICAgdmVsaGEgZGEgcMOhZ2luYSksIGNvbSBvIGNhY2hlIHPDsyBjb21vIHJlc2VydmEgb2ZmbGluZTsgYXJxdWl2b3MgZG8KICAgcHLDs3ByaW8gYXBwIGVtIHN0YWxlLXdoaWxlLXJldmFsaWRhdGUuIENoYW1hZGFzIHBhcmEgZm9yYSAoQVBJcyBkZQogICBkb3dubG9hZCwgZm9udGVzLCBDRE5zIGRlIHbDrWRlbykgcGFzc2FtIGRpcmV0bywgc2VtIGludGVyY2VwdGHDp8Ojby4KICAgQXR1YWxpemHDp8Ojbzogc3ViaXIgbyBDQUNIRSBhIGNhZGEgbXVkYW7Dp2Egdmlzw612ZWwgKG5vbWUsIGxheW91dCkg4oCUIMOpIG8KICAgcXVlIGZheiBvIG5hdmVnYWRvciBpbnN0YWxhciBlc3RhIHZlcnPDo28sIGFwYWdhciBvcyBjYWNoZXMgYW50aWdvcwogICAoaW5jbHVzaXZlIG9zIGRlIHZlcnPDtWVzIGNvbSBvIG5vbWUgYW50aWdvIGRvIGFwcCkgZSwgbmEgaW5zdGFsYcOnw6NvLAogICBidXNjYXIgYSBjYXNjYSBjb20gY2FjaGU6InJlbG9hZCIsIHF1ZSBpZ25vcmEgZSByZW5vdmEgbyBjYWNoZSBIVFRQIGRvCiAgIGFwYXJlbGhvLiBTZW0gaXNzbywgdW0gY2VsdWxhciBjb20gYSBww6FnaW5hIGFudGlnYSBlbSBjYWNoZSBjb250aW51YXZhCiAgIG1vc3RyYW5kbyBhIHZlcnPDo28gdmVsaGEgbWVzbW8gZGVwb2lzIGRhIGNvcnJlw6fDo28gcHVibGljYWRhLiAqLwp2YXIgQ0FDSEUgPSAiemluZXJ2aWxkLXY2IjsKdmFyIFNIRUxMID0gWwogICIuLi9pbmRleC5odG1sIiwKICAibWFuaWZlc3QuanNvbiIsCiAgImxhbWUubWluLmpzIiwKICAiaWNvbi0xOTIucG5nIiwKICAiaWNvbi01MTIucG5nIiwKICAiaWNvbi1tYXNrYWJsZS01MTIucG5nIiwKICAiYXBwbGUtdG91Y2gtaWNvbi5wbmciCl07CgpzZWxmLmFkZEV2ZW50TGlzdGVuZXIoImluc3RhbGwiLCBmdW5jdGlvbiAoZXZlbnQpIHsKICBldmVudC53YWl0VW50aWwoCiAgICBjYWNoZXMub3BlbihDQUNIRSkudGhlbihmdW5jdGlvbiAoY2FjaGUpIHsKICAgICAgLy8gY2FjaGU6InJlbG9hZCIgZW0gY2FkYSBhcnF1aXZvOiBudW5jYSBtb250YSBhIGNhc2NhIG5vdmEgYSBwYXJ0aXIKICAgICAgLy8gZGUgY8OzcGlhIHZlbGhhIGRvIGNhY2hlIEhUVFAsIGUgYWluZGEgcmVub3ZhIGVzc2UgY2FjaGUg4oCUIGEKICAgICAgLy8gcHLDs3hpbWEgYWJlcnR1cmEgZGEgcMOhZ2luYSBqw6EgcGVnYSBhIHZlcnPDo28gbm92YS4KICAgICAgcmV0dXJuIFByb21pc2UuYWxsKFNIRUxMLm1hcChmdW5jdGlvbiAodXJsKSB7CiAgICAgICAgcmV0dXJuIGZldGNoKHVybCwgeyBjYWNoZTogInJlbG9hZCIsIGNyZWRlbnRpYWxzOiAic2FtZS1vcmlnaW4iIH0pCiAgICAgICAgICAudGhlbihmdW5jdGlvbiAocmVzcG9uc2UpIHsKICAgICAgICAgICAgaWYgKHJlc3BvbnNlICYmIHJlc3BvbnNlLm9rKSByZXR1cm4gY2FjaGUucHV0KHVybCwgcmVzcG9uc2UpOwogICAgICAgICAgfSkKICAgICAgICAgIC5jYXRjaChmdW5jdGlvbiAoKSB7IC8qIGFycXVpdm8gb3BjaW9uYWwgZm9yYSBkbyBhcjogc2VndWUgKi8gfSk7CiAgICAgIH0pKTsKICAgIH0pLnRoZW4oZnVuY3Rpb24gKCkgewogICAgICByZXR1cm4gc2VsZi5za2lwV2FpdGluZygpOwogICAgfSkKICApOwp9KTsKCnNlbGYuYWRkRXZlbnRMaXN0ZW5lcigiYWN0aXZhdGUiLCBmdW5jdGlvbiAoZXZlbnQpIHsKICBldmVudC53YWl0VW50aWwoCiAgICBjYWNoZXMua2V5cygpLnRoZW4oZnVuY3Rpb24gKGtleXMpIHsKICAgICAgcmV0dXJuIFByb21pc2UuYWxsKGtleXMubWFwKGZ1bmN0aW9uIChrZXkpIHsKICAgICAgICByZXR1cm4ga2V5ID09PSBDQUNIRSA/IG51bGwgOiBjYWNoZXMuZGVsZXRlKGtleSk7CiAgICAgIH0pKTsKICAgIH0pLnRoZW4oZnVuY3Rpb24gKCkgewogICAgICByZXR1cm4gc2VsZi5jbGllbnRzLmNsYWltKCk7CiAgICB9KQogICk7Cn0pOwoKc2VsZi5hZGRFdmVudExpc3RlbmVyKCJmZXRjaCIsIGZ1bmN0aW9uIChldmVudCkgewogIHZhciByZXF1ZXN0ID0gZXZlbnQucmVxdWVzdDsKICBpZiAocmVxdWVzdC5tZXRob2QgIT09ICJHRVQiKSByZXR1cm47CgogIHZhciB1cmwgPSBuZXcgVVJMKHJlcXVlc3QudXJsKTsKICBpZiAodXJsLm9yaWdpbiAhPT0gc2VsZi5sb2NhdGlvbi5vcmlnaW4pIHJldHVybjsKCiAgaWYgKHJlcXVlc3QubW9kZSA9PT0gIm5hdmlnYXRlIikgewogICAgZXZlbnQucmVzcG9uZFdpdGgoCiAgICAgIC8vIGNhY2hlOiJuby1jYWNoZSIgZm9yw6dhIHJldmFsaWRhciBjb20gbyBzZXJ2aWRvcjogc2VtIGlzc28gbwogICAgICAvLyBuYXZlZ2Fkb3IgcG9kZSByZXVzYXIgYSBww6FnaW5hIGFudGlnYSBkbyBjYWNoZSBIVFRQIHBvciBoZXVyw61zdGljYQogICAgICAvLyBlIG8gdXN1w6FyaW8gZmljYSBwcmVzbyBudW1hIHZlcnPDo28gdmVsaGEuCiAgICAgIGZldGNoKHJlcXVlc3QsIHsgY2FjaGU6ICJuby1jYWNoZSIgfSkudGhlbihmdW5jdGlvbiAocmVzcG9uc2UpIHsKICAgICAgICB2YXIgY29weSA9IHJlc3BvbnNlLmNsb25lKCk7CiAgICAgICAgY2FjaGVzLm9wZW4oQ0FDSEUpLnRoZW4oZnVuY3Rpb24gKGNhY2hlKSB7CiAgICAgICAgICBjYWNoZS5wdXQoIi4uL2luZGV4Lmh0bWwiLCBjb3B5KTsKICAgICAgICB9KTsKICAgICAgICByZXR1cm4gcmVzcG9uc2U7CiAgICAgIH0pLmNhdGNoKGZ1bmN0aW9uICgpIHsKICAgICAgICByZXR1cm4gY2FjaGVzLm1hdGNoKCIuLi9pbmRleC5odG1sIik7CiAgICAgIH0pCiAgICApOwogICAgcmV0dXJuOwogIH0KCiAgZXZlbnQucmVzcG9uZFdpdGgoCiAgICBjYWNoZXMubWF0Y2gocmVxdWVzdCkudGhlbihmdW5jdGlvbiAoY2FjaGVkKSB7CiAgICAgIHZhciBuZXR3b3JrID0gZmV0Y2gocmVxdWVzdCwgeyBjYWNoZTogIm5vLWNhY2hlIiB9KS50aGVuKGZ1bmN0aW9uIChyZXNwb25zZSkgewogICAgICAgIGlmIChyZXNwb25zZSAmJiByZXNwb25zZS5vaykgewogICAgICAgICAgdmFyIGNvcHkgPSByZXNwb25zZS5jbG9uZSgpOwogICAgICAgICAgY2FjaGVzLm9wZW4oQ0FDSEUpLnRoZW4oZnVuY3Rpb24gKGNhY2hlKSB7CiAgICAgICAgICAgIGNhY2hlLnB1dChyZXF1ZXN0LCBjb3B5KTsKICAgICAgICAgIH0pOwogICAgICAgIH0KICAgICAgICByZXR1cm4gcmVzcG9uc2U7CiAgICAgIH0pLmNhdGNoKGZ1bmN0aW9uICgpIHsKICAgICAgICByZXR1cm4gY2FjaGVkOwogICAgICB9KTsKICAgICAgcmV0dXJuIGNhY2hlZCB8fCBuZXR3b3JrOwogICAgfSkKICApOwp9KTsK", { scope: "./", updateViaCache: "none" })
                 .catch(function () {
-                  return navigator.serviceWorker.register("data:application/javascript;base64,LyogWmluZXJ2aWxkIOKAlCBzZXJ2aWNlIHdvcmtlci4KICAgRmljYSBlbSBhc3NldHMvICjDum5pY2EgcGFzdGEgc2VydmlkYSBhbMOpbSBkbyBpbmRleC5odG1sKSwgZW50w6NvIG8gZXNjb3BvCiAgIHBhZHLDo28gZGVsZSBjb2JyZSBhc3NldHMvLiBBIHDDoWdpbmEgdGVudGEgcmVnaXN0cmFyIGNvbSBlc2NvcG8gZGEgcmFpejoKICAgc2UgbyBzZXJ2aWRvciB1bSBkaWEgbWFuZGFyIG8gY2FiZcOnYWxobyBTZXJ2aWNlLVdvcmtlci1BbGxvd2VkLCBlbGUgcGFzc2EKICAgYSBjb250cm9sYXIgYSBww6FnaW5hIGludGVpcmEgZSBvIENocm9tZSBvZmVyZWNlIGEgaW5zdGFsYcOnw6NvIGNvbXBsZXRhLgogICBTZW0gaXNzbywgZWxlIGFpbmRhIGd1YXJkYSBhIGNhc2NhIGRvIGFwcCBlbSBjYWNoZS4KICAgRXN0cmF0w6lnaWE6IG5hdmVnYcOnw6NvIHNlbXByZSBwZWxhIHJlZGUgcHJpbWVpcm8gKG51bmNhIHNlcnZlIHZlcnPDo28KICAgdmVsaGEgZGEgcMOhZ2luYSksIGNvbSBvIGNhY2hlIHPDsyBjb21vIHJlc2VydmEgb2ZmbGluZTsgYXJxdWl2b3MgZG8KICAgcHLDs3ByaW8gYXBwIGVtIHN0YWxlLXdoaWxlLXJldmFsaWRhdGUuIENoYW1hZGFzIHBhcmEgZm9yYSAoQVBJcyBkZQogICBkb3dubG9hZCwgZm9udGVzLCBDRE5zIGRlIHbDrWRlbykgcGFzc2FtIGRpcmV0bywgc2VtIGludGVyY2VwdGHDp8Ojby4KICAgQXR1YWxpemHDp8Ojbzogc3ViaXIgbyBDQUNIRSBhIGNhZGEgbXVkYW7Dp2Egdmlzw612ZWwgKG5vbWUsIGxheW91dCkg4oCUIMOpIG8KICAgcXVlIGZheiBvIG5hdmVnYWRvciBpbnN0YWxhciBlc3RhIHZlcnPDo28sIGFwYWdhciBvcyBjYWNoZXMgYW50aWdvcwogICAoaW5jbHVzaXZlIG9zIGRlIHZlcnPDtWVzIGNvbSBvIG5vbWUgYW50aWdvIGRvIGFwcCkgZSwgbmEgaW5zdGFsYcOnw6NvLAogICBidXNjYXIgYSBjYXNjYSBjb20gY2FjaGU6InJlbG9hZCIsIHF1ZSBpZ25vcmEgZSByZW5vdmEgbyBjYWNoZSBIVFRQIGRvCiAgIGFwYXJlbGhvLiBTZW0gaXNzbywgdW0gY2VsdWxhciBjb20gYSBww6FnaW5hIGFudGlnYSBlbSBjYWNoZSBjb250aW51YXZhCiAgIG1vc3RyYW5kbyBhIHZlcnPDo28gdmVsaGEgbWVzbW8gZGVwb2lzIGRhIGNvcnJlw6fDo28gcHVibGljYWRhLiAqLwp2YXIgQ0FDSEUgPSAiemluZXJ2aWxkLXY1IjsKdmFyIFNIRUxMID0gWwogICIuLi9pbmRleC5odG1sIiwKICAibWFuaWZlc3QuanNvbiIsCiAgImxhbWUubWluLmpzIiwKICAiaWNvbi0xOTIucG5nIiwKICAiaWNvbi01MTIucG5nIiwKICAiaWNvbi1tYXNrYWJsZS01MTIucG5nIiwKICAiYXBwbGUtdG91Y2gtaWNvbi5wbmciCl07CgpzZWxmLmFkZEV2ZW50TGlzdGVuZXIoImluc3RhbGwiLCBmdW5jdGlvbiAoZXZlbnQpIHsKICBldmVudC53YWl0VW50aWwoCiAgICBjYWNoZXMub3BlbihDQUNIRSkudGhlbihmdW5jdGlvbiAoY2FjaGUpIHsKICAgICAgLy8gY2FjaGU6InJlbG9hZCIgZW0gY2FkYSBhcnF1aXZvOiBudW5jYSBtb250YSBhIGNhc2NhIG5vdmEgYSBwYXJ0aXIKICAgICAgLy8gZGUgY8OzcGlhIHZlbGhhIGRvIGNhY2hlIEhUVFAsIGUgYWluZGEgcmVub3ZhIGVzc2UgY2FjaGUg4oCUIGEKICAgICAgLy8gcHLDs3hpbWEgYWJlcnR1cmEgZGEgcMOhZ2luYSBqw6EgcGVnYSBhIHZlcnPDo28gbm92YS4KICAgICAgcmV0dXJuIFByb21pc2UuYWxsKFNIRUxMLm1hcChmdW5jdGlvbiAodXJsKSB7CiAgICAgICAgcmV0dXJuIGZldGNoKHVybCwgeyBjYWNoZTogInJlbG9hZCIsIGNyZWRlbnRpYWxzOiAic2FtZS1vcmlnaW4iIH0pCiAgICAgICAgICAudGhlbihmdW5jdGlvbiAocmVzcG9uc2UpIHsKICAgICAgICAgICAgaWYgKHJlc3BvbnNlICYmIHJlc3BvbnNlLm9rKSByZXR1cm4gY2FjaGUucHV0KHVybCwgcmVzcG9uc2UpOwogICAgICAgICAgfSkKICAgICAgICAgIC5jYXRjaChmdW5jdGlvbiAoKSB7IC8qIGFycXVpdm8gb3BjaW9uYWwgZm9yYSBkbyBhcjogc2VndWUgKi8gfSk7CiAgICAgIH0pKTsKICAgIH0pLnRoZW4oZnVuY3Rpb24gKCkgewogICAgICByZXR1cm4gc2VsZi5za2lwV2FpdGluZygpOwogICAgfSkKICApOwp9KTsKCnNlbGYuYWRkRXZlbnRMaXN0ZW5lcigiYWN0aXZhdGUiLCBmdW5jdGlvbiAoZXZlbnQpIHsKICBldmVudC53YWl0VW50aWwoCiAgICBjYWNoZXMua2V5cygpLnRoZW4oZnVuY3Rpb24gKGtleXMpIHsKICAgICAgcmV0dXJuIFByb21pc2UuYWxsKGtleXMubWFwKGZ1bmN0aW9uIChrZXkpIHsKICAgICAgICByZXR1cm4ga2V5ID09PSBDQUNIRSA/IG51bGwgOiBjYWNoZXMuZGVsZXRlKGtleSk7CiAgICAgIH0pKTsKICAgIH0pLnRoZW4oZnVuY3Rpb24gKCkgewogICAgICByZXR1cm4gc2VsZi5jbGllbnRzLmNsYWltKCk7CiAgICB9KQogICk7Cn0pOwoKc2VsZi5hZGRFdmVudExpc3RlbmVyKCJmZXRjaCIsIGZ1bmN0aW9uIChldmVudCkgewogIHZhciByZXF1ZXN0ID0gZXZlbnQucmVxdWVzdDsKICBpZiAocmVxdWVzdC5tZXRob2QgIT09ICJHRVQiKSByZXR1cm47CgogIHZhciB1cmwgPSBuZXcgVVJMKHJlcXVlc3QudXJsKTsKICBpZiAodXJsLm9yaWdpbiAhPT0gc2VsZi5sb2NhdGlvbi5vcmlnaW4pIHJldHVybjsKCiAgaWYgKHJlcXVlc3QubW9kZSA9PT0gIm5hdmlnYXRlIikgewogICAgZXZlbnQucmVzcG9uZFdpdGgoCiAgICAgIC8vIGNhY2hlOiJuby1jYWNoZSIgZm9yw6dhIHJldmFsaWRhciBjb20gbyBzZXJ2aWRvcjogc2VtIGlzc28gbwogICAgICAvLyBuYXZlZ2Fkb3IgcG9kZSByZXVzYXIgYSBww6FnaW5hIGFudGlnYSBkbyBjYWNoZSBIVFRQIHBvciBoZXVyw61zdGljYQogICAgICAvLyBlIG8gdXN1w6FyaW8gZmljYSBwcmVzbyBudW1hIHZlcnPDo28gdmVsaGEuCiAgICAgIGZldGNoKHJlcXVlc3QsIHsgY2FjaGU6ICJuby1jYWNoZSIgfSkudGhlbihmdW5jdGlvbiAocmVzcG9uc2UpIHsKICAgICAgICB2YXIgY29weSA9IHJlc3BvbnNlLmNsb25lKCk7CiAgICAgICAgY2FjaGVzLm9wZW4oQ0FDSEUpLnRoZW4oZnVuY3Rpb24gKGNhY2hlKSB7CiAgICAgICAgICBjYWNoZS5wdXQoIi4uL2luZGV4Lmh0bWwiLCBjb3B5KTsKICAgICAgICB9KTsKICAgICAgICByZXR1cm4gcmVzcG9uc2U7CiAgICAgIH0pLmNhdGNoKGZ1bmN0aW9uICgpIHsKICAgICAgICByZXR1cm4gY2FjaGVzLm1hdGNoKCIuLi9pbmRleC5odG1sIik7CiAgICAgIH0pCiAgICApOwogICAgcmV0dXJuOwogIH0KCiAgZXZlbnQucmVzcG9uZFdpdGgoCiAgICBjYWNoZXMubWF0Y2gocmVxdWVzdCkudGhlbihmdW5jdGlvbiAoY2FjaGVkKSB7CiAgICAgIHZhciBuZXR3b3JrID0gZmV0Y2gocmVxdWVzdCwgeyBjYWNoZTogIm5vLWNhY2hlIiB9KS50aGVuKGZ1bmN0aW9uIChyZXNwb25zZSkgewogICAgICAgIGlmIChyZXNwb25zZSAmJiByZXNwb25zZS5vaykgewogICAgICAgICAgdmFyIGNvcHkgPSByZXNwb25zZS5jbG9uZSgpOwogICAgICAgICAgY2FjaGVzLm9wZW4oQ0FDSEUpLnRoZW4oZnVuY3Rpb24gKGNhY2hlKSB7CiAgICAgICAgICAgIGNhY2hlLnB1dChyZXF1ZXN0LCBjb3B5KTsKICAgICAgICAgIH0pOwogICAgICAgIH0KICAgICAgICByZXR1cm4gcmVzcG9uc2U7CiAgICAgIH0pLmNhdGNoKGZ1bmN0aW9uICgpIHsKICAgICAgICByZXR1cm4gY2FjaGVkOwogICAgICB9KTsKICAgICAgcmV0dXJuIGNhY2hlZCB8fCBuZXR3b3JrOwogICAgfSkKICApOwp9KTsK", { updateViaCache: "none" });
+                  return navigator.serviceWorker.register("data:application/javascript;base64,LyogWmluZXJ2aWxkIOKAlCBzZXJ2aWNlIHdvcmtlci4KICAgRmljYSBlbSBhc3NldHMvICjDum5pY2EgcGFzdGEgc2VydmlkYSBhbMOpbSBkbyBpbmRleC5odG1sKSwgZW50w6NvIG8gZXNjb3BvCiAgIHBhZHLDo28gZGVsZSBjb2JyZSBhc3NldHMvLiBBIHDDoWdpbmEgdGVudGEgcmVnaXN0cmFyIGNvbSBlc2NvcG8gZGEgcmFpejoKICAgc2UgbyBzZXJ2aWRvciB1bSBkaWEgbWFuZGFyIG8gY2FiZcOnYWxobyBTZXJ2aWNlLVdvcmtlci1BbGxvd2VkLCBlbGUgcGFzc2EKICAgYSBjb250cm9sYXIgYSBww6FnaW5hIGludGVpcmEgZSBvIENocm9tZSBvZmVyZWNlIGEgaW5zdGFsYcOnw6NvIGNvbXBsZXRhLgogICBTZW0gaXNzbywgZWxlIGFpbmRhIGd1YXJkYSBhIGNhc2NhIGRvIGFwcCBlbSBjYWNoZS4KICAgRXN0cmF0w6lnaWE6IG5hdmVnYcOnw6NvIHNlbXByZSBwZWxhIHJlZGUgcHJpbWVpcm8gKG51bmNhIHNlcnZlIHZlcnPDo28KICAgdmVsaGEgZGEgcMOhZ2luYSksIGNvbSBvIGNhY2hlIHPDsyBjb21vIHJlc2VydmEgb2ZmbGluZTsgYXJxdWl2b3MgZG8KICAgcHLDs3ByaW8gYXBwIGVtIHN0YWxlLXdoaWxlLXJldmFsaWRhdGUuIENoYW1hZGFzIHBhcmEgZm9yYSAoQVBJcyBkZQogICBkb3dubG9hZCwgZm9udGVzLCBDRE5zIGRlIHbDrWRlbykgcGFzc2FtIGRpcmV0bywgc2VtIGludGVyY2VwdGHDp8Ojby4KICAgQXR1YWxpemHDp8Ojbzogc3ViaXIgbyBDQUNIRSBhIGNhZGEgbXVkYW7Dp2Egdmlzw612ZWwgKG5vbWUsIGxheW91dCkg4oCUIMOpIG8KICAgcXVlIGZheiBvIG5hdmVnYWRvciBpbnN0YWxhciBlc3RhIHZlcnPDo28sIGFwYWdhciBvcyBjYWNoZXMgYW50aWdvcwogICAoaW5jbHVzaXZlIG9zIGRlIHZlcnPDtWVzIGNvbSBvIG5vbWUgYW50aWdvIGRvIGFwcCkgZSwgbmEgaW5zdGFsYcOnw6NvLAogICBidXNjYXIgYSBjYXNjYSBjb20gY2FjaGU6InJlbG9hZCIsIHF1ZSBpZ25vcmEgZSByZW5vdmEgbyBjYWNoZSBIVFRQIGRvCiAgIGFwYXJlbGhvLiBTZW0gaXNzbywgdW0gY2VsdWxhciBjb20gYSBww6FnaW5hIGFudGlnYSBlbSBjYWNoZSBjb250aW51YXZhCiAgIG1vc3RyYW5kbyBhIHZlcnPDo28gdmVsaGEgbWVzbW8gZGVwb2lzIGRhIGNvcnJlw6fDo28gcHVibGljYWRhLiAqLwp2YXIgQ0FDSEUgPSAiemluZXJ2aWxkLXY2IjsKdmFyIFNIRUxMID0gWwogICIuLi9pbmRleC5odG1sIiwKICAibWFuaWZlc3QuanNvbiIsCiAgImxhbWUubWluLmpzIiwKICAiaWNvbi0xOTIucG5nIiwKICAiaWNvbi01MTIucG5nIiwKICAiaWNvbi1tYXNrYWJsZS01MTIucG5nIiwKICAiYXBwbGUtdG91Y2gtaWNvbi5wbmciCl07CgpzZWxmLmFkZEV2ZW50TGlzdGVuZXIoImluc3RhbGwiLCBmdW5jdGlvbiAoZXZlbnQpIHsKICBldmVudC53YWl0VW50aWwoCiAgICBjYWNoZXMub3BlbihDQUNIRSkudGhlbihmdW5jdGlvbiAoY2FjaGUpIHsKICAgICAgLy8gY2FjaGU6InJlbG9hZCIgZW0gY2FkYSBhcnF1aXZvOiBudW5jYSBtb250YSBhIGNhc2NhIG5vdmEgYSBwYXJ0aXIKICAgICAgLy8gZGUgY8OzcGlhIHZlbGhhIGRvIGNhY2hlIEhUVFAsIGUgYWluZGEgcmVub3ZhIGVzc2UgY2FjaGUg4oCUIGEKICAgICAgLy8gcHLDs3hpbWEgYWJlcnR1cmEgZGEgcMOhZ2luYSBqw6EgcGVnYSBhIHZlcnPDo28gbm92YS4KICAgICAgcmV0dXJuIFByb21pc2UuYWxsKFNIRUxMLm1hcChmdW5jdGlvbiAodXJsKSB7CiAgICAgICAgcmV0dXJuIGZldGNoKHVybCwgeyBjYWNoZTogInJlbG9hZCIsIGNyZWRlbnRpYWxzOiAic2FtZS1vcmlnaW4iIH0pCiAgICAgICAgICAudGhlbihmdW5jdGlvbiAocmVzcG9uc2UpIHsKICAgICAgICAgICAgaWYgKHJlc3BvbnNlICYmIHJlc3BvbnNlLm9rKSByZXR1cm4gY2FjaGUucHV0KHVybCwgcmVzcG9uc2UpOwogICAgICAgICAgfSkKICAgICAgICAgIC5jYXRjaChmdW5jdGlvbiAoKSB7IC8qIGFycXVpdm8gb3BjaW9uYWwgZm9yYSBkbyBhcjogc2VndWUgKi8gfSk7CiAgICAgIH0pKTsKICAgIH0pLnRoZW4oZnVuY3Rpb24gKCkgewogICAgICByZXR1cm4gc2VsZi5za2lwV2FpdGluZygpOwogICAgfSkKICApOwp9KTsKCnNlbGYuYWRkRXZlbnRMaXN0ZW5lcigiYWN0aXZhdGUiLCBmdW5jdGlvbiAoZXZlbnQpIHsKICBldmVudC53YWl0VW50aWwoCiAgICBjYWNoZXMua2V5cygpLnRoZW4oZnVuY3Rpb24gKGtleXMpIHsKICAgICAgcmV0dXJuIFByb21pc2UuYWxsKGtleXMubWFwKGZ1bmN0aW9uIChrZXkpIHsKICAgICAgICByZXR1cm4ga2V5ID09PSBDQUNIRSA/IG51bGwgOiBjYWNoZXMuZGVsZXRlKGtleSk7CiAgICAgIH0pKTsKICAgIH0pLnRoZW4oZnVuY3Rpb24gKCkgewogICAgICByZXR1cm4gc2VsZi5jbGllbnRzLmNsYWltKCk7CiAgICB9KQogICk7Cn0pOwoKc2VsZi5hZGRFdmVudExpc3RlbmVyKCJmZXRjaCIsIGZ1bmN0aW9uIChldmVudCkgewogIHZhciByZXF1ZXN0ID0gZXZlbnQucmVxdWVzdDsKICBpZiAocmVxdWVzdC5tZXRob2QgIT09ICJHRVQiKSByZXR1cm47CgogIHZhciB1cmwgPSBuZXcgVVJMKHJlcXVlc3QudXJsKTsKICBpZiAodXJsLm9yaWdpbiAhPT0gc2VsZi5sb2NhdGlvbi5vcmlnaW4pIHJldHVybjsKCiAgaWYgKHJlcXVlc3QubW9kZSA9PT0gIm5hdmlnYXRlIikgewogICAgZXZlbnQucmVzcG9uZFdpdGgoCiAgICAgIC8vIGNhY2hlOiJuby1jYWNoZSIgZm9yw6dhIHJldmFsaWRhciBjb20gbyBzZXJ2aWRvcjogc2VtIGlzc28gbwogICAgICAvLyBuYXZlZ2Fkb3IgcG9kZSByZXVzYXIgYSBww6FnaW5hIGFudGlnYSBkbyBjYWNoZSBIVFRQIHBvciBoZXVyw61zdGljYQogICAgICAvLyBlIG8gdXN1w6FyaW8gZmljYSBwcmVzbyBudW1hIHZlcnPDo28gdmVsaGEuCiAgICAgIGZldGNoKHJlcXVlc3QsIHsgY2FjaGU6ICJuby1jYWNoZSIgfSkudGhlbihmdW5jdGlvbiAocmVzcG9uc2UpIHsKICAgICAgICB2YXIgY29weSA9IHJlc3BvbnNlLmNsb25lKCk7CiAgICAgICAgY2FjaGVzLm9wZW4oQ0FDSEUpLnRoZW4oZnVuY3Rpb24gKGNhY2hlKSB7CiAgICAgICAgICBjYWNoZS5wdXQoIi4uL2luZGV4Lmh0bWwiLCBjb3B5KTsKICAgICAgICB9KTsKICAgICAgICByZXR1cm4gcmVzcG9uc2U7CiAgICAgIH0pLmNhdGNoKGZ1bmN0aW9uICgpIHsKICAgICAgICByZXR1cm4gY2FjaGVzLm1hdGNoKCIuLi9pbmRleC5odG1sIik7CiAgICAgIH0pCiAgICApOwogICAgcmV0dXJuOwogIH0KCiAgZXZlbnQucmVzcG9uZFdpdGgoCiAgICBjYWNoZXMubWF0Y2gocmVxdWVzdCkudGhlbihmdW5jdGlvbiAoY2FjaGVkKSB7CiAgICAgIHZhciBuZXR3b3JrID0gZmV0Y2gocmVxdWVzdCwgeyBjYWNoZTogIm5vLWNhY2hlIiB9KS50aGVuKGZ1bmN0aW9uIChyZXNwb25zZSkgewogICAgICAgIGlmIChyZXNwb25zZSAmJiByZXNwb25zZS5vaykgewogICAgICAgICAgdmFyIGNvcHkgPSByZXNwb25zZS5jbG9uZSgpOwogICAgICAgICAgY2FjaGVzLm9wZW4oQ0FDSEUpLnRoZW4oZnVuY3Rpb24gKGNhY2hlKSB7CiAgICAgICAgICAgIGNhY2hlLnB1dChyZXF1ZXN0LCBjb3B5KTsKICAgICAgICAgIH0pOwogICAgICAgIH0KICAgICAgICByZXR1cm4gcmVzcG9uc2U7CiAgICAgIH0pLmNhdGNoKGZ1bmN0aW9uICgpIHsKICAgICAgICByZXR1cm4gY2FjaGVkOwogICAgICB9KTsKICAgICAgcmV0dXJuIGNhY2hlZCB8fCBuZXR3b3JrOwogICAgfSkKICApOwp9KTsK", { updateViaCache: "none" });
                 })
                 .then(function (reg) {
                   if (!reg) return;
