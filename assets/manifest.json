@@ -1,0 +1,38 @@
+{
+  "background_color": "#050505",
+  "categories": [
+    "utilities",
+    "entertainment"
+  ],
+  "description": "Cole o link e baixe vídeo público em MP4 — ou só o áudio em MP3 — do Instagram, Facebook, TikTok, YouTube, Kwai, Shopee, Threads, X e Pinterest.",
+  "dir": "ltr",
+  "display": "standalone",
+  "icons": [
+    {
+      "purpose": "any",
+      "sizes": "192x192",
+      "src": "icon-192.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "any",
+      "sizes": "512x512",
+      "src": "icon-512.png",
+      "type": "image/png"
+    },
+    {
+      "purpose": "maskable",
+      "sizes": "512x512",
+      "src": "icon-maskable-512.png",
+      "type": "image/png"
+    }
+  ],
+  "id": "../index.html",
+  "lang": "pt-BR",
+  "name": "zinervideo — baixar vídeo por link",
+  "orientation": "portrait",
+  "scope": "../",
+  "short_name": "zinervideo",
+  "start_url": "../index.html",
+  "theme_color": "#050505"
+}
